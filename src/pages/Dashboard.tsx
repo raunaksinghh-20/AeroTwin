@@ -18,6 +18,7 @@ import StatCard from "../components/common/StatCard";
 import InstrumentCard from "../components/common/InstrumentCard";
 import EmergencyAbortCard from "../components/common/EmergencyAbortCard";
 import SolenoidValveCard from "../components/common/SolenoidValveCard";
+import FcFanCard from "../components/common/FcFanCard";
 
 /* ── Flight ────────────────────────────────────────────── */
 import ThrottleControlPanel from "../components/flight/ThrottleControlPanel";
@@ -94,6 +95,7 @@ export default function Dashboard() {
       {/* ════════════════ ROW 1 — STAT CARDS ════════════════ */}
       <section className={styles.statRow}>
         <SolenoidValveCard />
+        <FcFanCard />
         <StatCard
           label="BATT · %"
           value={battery.percentage.toFixed(0)}

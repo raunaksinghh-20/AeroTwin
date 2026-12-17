@@ -1,6 +1,6 @@
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
@@ -95,13 +95,17 @@ fn parse_struct_telemetry(buf: &[u8], len: usize) -> Option<EspTelemetry> {
 
 /* ── Tauri State ────────────────────────────────────────── */
 
+/// Address the last telemetry packet came from; commands are sent back to it.
+static BOARD_IP: Mutex<Option<IpAddr>> = Mutex::new(None);
+
 struct UdpState {
     current_port: Arc<AtomicU16>,
 }
 
 /// Handles incoming UDP buffer: parses 56-byte TelemetryData struct, falls back to raw UTF-8 forward.
-fn handle_udp_data(app_handle: &AppHandle, buffer: &[u8], size: usize) {
+fn handle_udp_data(app_handle: &AppHandle, buffer: &[u8], size: usize, sender: IpAddr) {
     if let Some(telemetry) = parse_struct_telemetry(buffer, size) {
+        *BOARD_IP.lock().unwrap() = Some(sender);
         // Successfully parsed struct telemetry — serialize as JSON and emit
         match serde_json::to_string(&telemetry) {
             Ok(json) => {
@@ -159,8 +163,8 @@ fn change_udp_port(
 
         while port_ref.load(Ordering::Relaxed) == port {
             match socket.recv_from(&mut buffer) {
-                Ok((size, _sender)) => {
-                    handle_udp_data(&app_handle, &buffer, size);
+                Ok((size, sender)) => {
+                    handle_udp_data(&app_handle, &buffer, size, sender.ip());
                 }
                 Err(ref e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
@@ -198,10 +202,15 @@ fn send_command(command_type: u8, value: u8) -> Result<(), String> {
         .set_broadcast(true)
         .map_err(|e| format!("Failed to enable broadcast: {}", e))?;
 
-    // Broadcast to 255.255.255.255:8889 (and/or 192.168.1.255:8889)
+    // Send straight to the board once telemetry has been seen. A 255.255.255.255
+    // broadcast can leave through the wrong network adapter, so it is only a fallback.
+    let target = BOARD_IP
+        .lock()
+        .unwrap()
+        .unwrap_or(IpAddr::from([255, 255, 255, 255]));
     socket
-        .send_to(&packet, "255.255.255.255:8889")
-        .map_err(|e| format!("Failed to send UDP broadcast: {}", e))?;
+        .send_to(&packet, (target, 8889))
+        .map_err(|e| format!("Failed to send UDP command: {}", e))?;
 
     Ok(())
 }
@@ -232,8 +241,8 @@ pub fn run() {
 
                 while port_ref.load(Ordering::Relaxed) == 8888 {
                     match socket.recv_from(&mut buffer) {
-                        Ok((size, _sender)) => {
-                            handle_udp_data(&app_handle, &buffer, size);
+                        Ok((size, sender)) => {
+                            handle_udp_data(&app_handle, &buffer, size, sender.ip());
                         }
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
