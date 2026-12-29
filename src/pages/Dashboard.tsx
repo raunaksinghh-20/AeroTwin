@@ -62,14 +62,17 @@ export default function Dashboard() {
     </div>
   );
 
+  const batteryRemainingTime = battery.batteryRemainingTime;
+  const H2remainingTime = fuelCell.H2remainingTime;
+
   const batteryTimeLabel =
-    battery.timeRemaining != null
-      ? `${battery.timeRemaining.toFixed(1)} hrs remaining`
+    batteryRemainingTime != null
+      ? `${batteryRemainingTime.toFixed(1)} hrs remaining`
       : "0 hrs remaining";
 
   const h2TimeLabel =
-    fuelCell.h2TimeRemaining != null
-      ? `${fuelCell.h2TimeRemaining.toFixed(1)} hrs remaining`
+    H2remainingTime != null
+      ? `${H2remainingTime.toFixed(1)} hrs remaining`
       : "0 hrs remaining";
 
   // H2 Fuel Tank bar for StatCard
@@ -126,7 +129,7 @@ export default function Dashboard() {
       {/* ════════════════ ROW 2 — POWER PANELS ══════════════ */}
       <section className={styles.powerRow}>
         <InstrumentCard
-          label="BATTERY (LiPo)"
+          label="FUEL CELL (H₂)"
           live={liveStatus}
           bracketFrame
           labelRight={<Zap size={12} strokeWidth={1.6} style={{ color: "var(--chart-battery)" }} />}
@@ -135,7 +138,7 @@ export default function Dashboard() {
         </InstrumentCard>
 
         <InstrumentCard
-          label="FUEL CELL (H₂)"
+          label="BATTERY (LiPo)"
           live={liveStatus}
           bracketFrame
           labelRight={<Zap size={12} strokeWidth={1.6} style={{ color: "var(--chart-fuel-cell)" }} />}
@@ -144,7 +147,7 @@ export default function Dashboard() {
         </InstrumentCard>
 
         <InstrumentCard
-          label="DC BUS (52V)"
+          label="DC BUS"
           live={liveStatus}
           bracketFrame
           labelRight={<Zap size={12} strokeWidth={1.6} style={{ color: "var(--chart-dc-bus)" }} />}

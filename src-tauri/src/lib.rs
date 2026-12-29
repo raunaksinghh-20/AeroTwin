@@ -26,6 +26,22 @@ use tauri::{AppHandle, Emitter, State};
 const STRUCT_TELEMETRY_SIZE: usize = 16 * 4; // 64 bytes (14 original + timeRemaining + h2TimeRemaining)
 /// Extended packet: the 16 floats above followed by roll, pitch, yaw (19 floats = 76 bytes)
 const STRUCT_TELEMETRY_SIZE_ATT: usize = 19 * 4;
+/// Status packet: the 19 floats above, then 6 more floats and 2 uint8 flags
+/// (102 bytes packed, 104 with the compiler's default padding)
+const STRUCT_TELEMETRY_SIZE_SYS: usize = 25 * 4 + 2;
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+struct SystemValues {
+    temperature: f32,
+    pressure_bar: f32,
+    throttle_percent: f32,
+    h2_grams: f32,
+    expected_power: f32,
+    actual_power: f32,
+    solenoid_open: bool,
+    fc_fan_on: bool,
+}
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -45,13 +61,16 @@ struct EspTelemetry {
     fc_power: f32,
     dc_bus_power: f32,
     /// Estimated battery time remaining in hours (sent by ESP32; 0 = unknown)
-    time_remaining: f32,
+    battery_remaining_time: f32,
     /// Estimated H2 fuel time remaining in hours (sent by ESP32; 0 = unknown)
-    h2_time_remaining: f32,
+    #[serde(rename = "H2remainingTime")]
+    h2_remaining_time: f32,
     /// Attitude in degrees (0 if the packet is the older 64-byte layout)
     roll: f32,
     pitch: f32,
     yaw: f32,
+    /// None if the packet is shorter than 102 bytes
+    system: Option<SystemValues>,
 }
 
 /// Parse the ESP32 64-byte TelemetryData struct (16 little-endian 32-bit IEEE 754 floats).
@@ -85,11 +104,21 @@ fn parse_struct_telemetry(buf: &[u8], len: usize) -> Option<EspTelemetry> {
         battery_power: read_f32(44),
         fc_power: read_f32(48),
         dc_bus_power: read_f32(52),
-        time_remaining: read_f32(56),
-        h2_time_remaining: read_f32(60),
+        battery_remaining_time: read_f32(56),
+        h2_remaining_time: read_f32(60),
         roll: if len >= STRUCT_TELEMETRY_SIZE_ATT { read_f32(64) } else { 0.0 },
         pitch: if len >= STRUCT_TELEMETRY_SIZE_ATT { read_f32(68) } else { 0.0 },
         yaw: if len >= STRUCT_TELEMETRY_SIZE_ATT { read_f32(72) } else { 0.0 },
+        system: (len >= STRUCT_TELEMETRY_SIZE_SYS).then(|| SystemValues {
+            temperature: read_f32(76),
+            pressure_bar: read_f32(80),
+            throttle_percent: read_f32(84),
+            h2_grams: read_f32(88),
+            expected_power: read_f32(92),
+            actual_power: read_f32(96),
+            solenoid_open: buf[100] != 0,
+            fc_fan_on: buf[101] != 0,
+        }),
     })
 }
 

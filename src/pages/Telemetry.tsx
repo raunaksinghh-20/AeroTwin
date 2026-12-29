@@ -5,11 +5,12 @@
    ──────────────────────────────────────────────────────── */
 
 import { useEffect, useRef, useState } from "react";
-import { Circle, Download, FileSpreadsheet, Square, Terminal, Timer, Trash2, Waypoints, X } from "lucide-react";
+import { Circle, Download, FileSpreadsheet, FileText, Square, Terminal, Timer, Trash2, Waypoints, X } from "lucide-react";
 import * as XLSX from "xlsx";
 
 import InstrumentCard from "../components/common/InstrumentCard";
 import TelemetryLineChart from "../charts/TelemetryLineChart";
+import { downloadTelemetryReport, type RecordingSession } from "../lib/telemetryReport";
 import { useTelemetryStore } from "../store/telemetryStore";
 import type { Telemetry, TelemetryPoint } from "../types/telemetry";
 
@@ -17,6 +18,27 @@ import styles from "./Telemetry.module.css";
 
 
 type CategoryTab = "ALL" | "GPS" | "BATTERY" | "FUEL_CELL" | "DC_BUS" | "COMMS";
+
+const fmt = (v: number | undefined, digits: number) => (v === undefined ? "--" : v.toFixed(digits));
+const fmtOnOff = (v: boolean | undefined) => (v === undefined ? "--" : v ? "ON" : "OFF");
+const fmtHours = (h: number | undefined) => {
+  if (h === undefined) return "--";
+  const mins = Math.round(h * 60);
+  return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+};
+
+function ValueRow({ label, value, unit }: { label: string; value: string; unit?: string }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+      <span style={{ color: "var(--text-instrument)" }}>{label}</span>
+      <span style={{ fontFamily: "var(--font-mono)", color: "var(--accent-cyan)", fontWeight: 600 }}>
+        {value}{unit && value !== "--" ? ` ${unit}` : ""}
+      </span>
+    </div>
+  );
+}
+
+const valueList = { padding: 12, background: "var(--surface-sunken)", borderRadius: 6, font: "var(--type-caption)", display: "flex", flexDirection: "column", gap: 6 } as const;
 
 function calcStats(history: TelemetryPoint[], currentVal: number) {
   if (history.length === 0) return { min: currentVal, max: currentVal, avg: currentVal };
@@ -27,6 +49,50 @@ function calcStats(history: TelemetryPoint[], currentVal: number) {
   return { min, max, avg };
 }
 
+
+/** One spreadsheet row, shared by the Excel and CSV exports. Blank = not sent by the board. */
+function toExportRow(f: Telemetry) {
+  return {
+    "Timestamp (Local)": new Date(f.timestamp).toLocaleTimeString(),
+    "Altitude (m)": f.flight.altitude,
+    "Airspeed (m/s)": f.flight.speed,
+    "Roll (deg)": f.flight.roll,
+    "Pitch (deg)": f.flight.pitch,
+    "Yaw (deg)": f.flight.yaw,
+    "GPS Latitude": f.gps.latitude,
+    "GPS Longitude": f.gps.longitude,
+    "GPS Satellites": f.gps.satellites,
+    "Battery Voltage (V)": f.battery.voltage,
+    "Battery Current (A)": f.battery.current,
+    "Battery Power (W)": f.batteryPower ?? f.battery.voltage * f.battery.current,
+    "Battery Remaining (%)": f.battery.percentage,
+    "Battery Time Left (h)": f.battery.batteryRemainingTime ?? "",
+    "Rear Throttle (%)": f.system?.throttlePercent ?? "",
+    "Fuel Cell Voltage (V)": f.fuelCell.voltage,
+    "Fuel Cell Current (A)": f.fuelCell.current,
+    "Fuel Cell Power (W)": f.fcPower ?? f.fuelCell.voltage * f.fuelCell.current,
+    "Actual Power (W)": f.system?.actualPower ?? "",
+    "Expected Power (W)": f.system?.expectedPower ?? "",
+    "H2 Remaining (%)": f.fuelCell.tankPercentage,
+    "H2 Mass (g)": f.system?.h2Grams ?? "",
+    "H2 Time Left (h)": f.fuelCell.H2remainingTime ?? "",
+    "Tank Pressure (bar)": f.system?.pressureBar ?? "",
+    "Temperature (°C)": f.system?.temperature ?? "",
+    "Solenoid Valve": f.system ? fmtOnOff(f.system.solenoidOpen) : "",
+    "FC Fan": f.system ? fmtOnOff(f.system.fcFanOn) : "",
+    "DC Bus Voltage (V)": f.dcBus.voltage,
+    "DC Bus Current (A)": f.dcBus.current,
+    "DC Bus Power (W)": f.dcBusPower ?? f.dcBus.voltage * f.dcBus.current,
+    "Motor Power (W)": f.motor?.power ?? 0,
+    "Radio RSSI (dBm)": f.signal.rssi,
+  };
+}
+
+function formatDuration(ms: number) {
+  const total = Math.floor(ms / 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(Math.floor(total / 3600))}:${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}`;
+}
 
 export default function Telemetry() {
   const [activeTab, setActiveTab] = useState<CategoryTab>("ALL");
@@ -41,114 +107,82 @@ export default function Telemetry() {
     }
   }, [downloadMsg]);
 
-  // Timed Recorder State
-  const [recordSeconds, setRecordSeconds] = useState<number>(30);
-  const [isRecording, setIsRecording] = useState<boolean>(false);
-  const [secondsLeft, setSecondsLeft] = useState<number>(0);
+  // Recorder State (start / stop times in epoch ms)
+  const [recordStart, setRecordStart] = useState<number | null>(null);
+  const [recordEnd, setRecordEnd] = useState<number | null>(null);
+  const [now, setNow] = useState<number>(0);
   const [recordedFrames, setRecordedFrames] = useState<Telemetry[]>([]);
-  const [recordingFinished, setRecordingFinished] = useState<boolean>(false);
+  const isRecording = recordStart !== null && recordEnd === null;
+  const durationMs = recordStart === null ? 0 : Math.max(0, (recordEnd ?? now) - recordStart);
 
   const current = useTelemetryStore((s) => s.current);
   const history = useTelemetryStore((s) => s.history);
+  const recentFrames = useTelemetryStore((s) => s.frames);
   const connected = useTelemetryStore((s) => s.connectionStatus === "connected");
-  const missionStartTime = useTelemetryStore((s) => s.missionStartTime);
 
   // Buffer incoming frames during recording
   const recordedFramesRef = useRef<Telemetry[]>([]);
 
   // Capture incoming telemetry snapshots when recording is active
   useEffect(() => {
-    if (isRecording && current) {
+    // Skip the snapshot that was already on screen when recording started
+    if (isRecording && current.timestamp >= recordStart!) {
       recordedFramesRef.current.push(current);
     }
-  }, [current, isRecording]);
+  }, [current, isRecording, recordStart]);
 
-  // Timed Recording Countdown
+  // Live duration while recording
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | null = null;
-    if (isRecording && secondsLeft > 0) {
-      interval = setInterval(() => {
-        setSecondsLeft((prev) => {
-          if (prev <= 1) {
-            // Stop recording when duration reached
-            setIsRecording(false);
-            setRecordingFinished(true);
-            setRecordedFrames([...recordedFramesRef.current]);
-            setDownloadMsg(`Recording complete! Captured ${recordedFramesRef.current.length} telemetry frames.`);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [isRecording, secondsLeft]);
+    if (!isRecording) return;
+    const interval = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(interval);
+  }, [isRecording]);
 
-  // Start Timed Recording
   const startRecording = () => {
+    const t = Date.now();
     recordedFramesRef.current = [];
     setRecordedFrames([]);
-    setRecordingFinished(false);
-    setSecondsLeft(recordSeconds);
-    setIsRecording(true);
-    setDownloadMsg(`Started recording telemetry for ${recordSeconds} seconds...`);
+    setRecordStart(t);
+    setRecordEnd(null);
+    setNow(t);
+    setDownloadMsg("Recording started.");
   };
 
-  // Manual Stop Recording
   const stopRecording = () => {
-    setIsRecording(false);
-    setRecordingFinished(true);
+    const t = Date.now();
+    setRecordEnd(t);
     setRecordedFrames([...recordedFramesRef.current]);
-    setDownloadMsg(`Recording stopped! Captured ${recordedFramesRef.current.length} telemetry frames.`);
+    setDownloadMsg(`Recording stopped after ${formatDuration(t - recordStart!)}. Captured ${recordedFramesRef.current.length} telemetry frames.`);
   };
 
   // Clear / Discard Recorded Frames
   const clearRecording = () => {
     recordedFramesRef.current = [];
     setRecordedFrames([]);
-    setRecordingFinished(false);
-    setIsRecording(false);
-    setSecondsLeft(0);
+    setRecordStart(null);
+    setRecordEnd(null);
     setDownloadMsg("Recorded frames cleared. Ready to start new recording.");
   };
 
   // Helper: Export Telemetry Snapshots to Excel (.xlsx)
-  const exportSnapshotsToExcel = (frames: Telemetry[], filename: string) => {
+  const exportSnapshotsToExcel = (frames: Telemetry[], filename: string, session?: RecordingSession) => {
     const wb = XLSX.utils.book_new();
 
-    const data = frames.map((f) => ({
-      "Timestamp (Local)": new Date(f.timestamp).toLocaleTimeString(),
-      "Epoch Ms": f.timestamp,
-      "Altitude (m)": f.flight.altitude,
-      "Airspeed (m/s)": f.flight.speed,
-      "Roll (deg)": f.flight.roll,
-      "Pitch (deg)": f.flight.pitch,
-      "Yaw (deg)": f.flight.yaw,
-      "GPS Latitude": f.gps.latitude,
-      "GPS Longitude": f.gps.longitude,
-      "GPS Satellites": f.gps.satellites,
-      "Battery Voltage (V)": f.battery.voltage,
-      "Battery Current (A)": f.battery.current,
-      "Battery Power (W)": f.batteryPower ?? f.battery.voltage * f.battery.current,
-      "Battery Level (%)": f.battery.percentage,
-      "Battery Temp (C)": f.battery.temperature,
-      "Fuel Cell Voltage (V)": f.fuelCell.voltage,
-      "Fuel Cell Current (A)": f.fuelCell.current,
-      "Fuel Cell Power (W)": f.fcPower ?? f.fuelCell.voltage * f.fuelCell.current,
-      "Fuel Cell Temp (C)": f.fuelCell.temperature,
-      "Fuel Cell Tank (%)": f.fuelCell.tankPercentage,
-      "Fuel Cell Pressure (bar)": f.fuelCell.pressure,
-      "DC Bus Voltage (V)": f.dcBus.voltage,
-      "DC Bus Current (A)": f.dcBus.current,
-      "DC Bus Power (W)": f.dcBusPower ?? f.dcBus.voltage * f.dcBus.current,
-      "Motor Power (W)": f.motor?.power ?? 0,
-      "RSSI (dBm)": f.signal.rssi,
-    }));
-
+    const data = frames.map((f) =>
+      session ? { ...toExportRow(f), "Elapsed (s)": Number(((f.timestamp - session.start) / 1000).toFixed(1)) } : toExportRow(f),
+    );
     const ws = XLSX.utils.json_to_sheet(data);
     XLSX.utils.book_append_sheet(wb, ws, "Telemetry Frames");
+    if (session) {
+      const summary = XLSX.utils.json_to_sheet([{
+        "Start": new Date(session.start).toLocaleString(),
+        "Stop": new Date(session.end).toLocaleString(),
+        "Duration (hh:mm:ss)": formatDuration(session.end - session.start),
+        "Duration (s)": Number(((session.end - session.start) / 1000).toFixed(1)),
+        "Frames": frames.length,
+      }]);
+      XLSX.utils.book_append_sheet(wb, summary, "Recording Summary");
+    }
     XLSX.writeFile(wb, filename);
 
     setDownloadMsg(`Exported ${frames.length} frames to ${filename}`);
@@ -156,13 +190,9 @@ export default function Telemetry() {
 
   // Helper: Export Telemetry Snapshots to CSV
   const exportSnapshotsToCSV = (frames: Telemetry[], filename: string) => {
-    let csv = "Timestamp,EpochMs,Altitude(m),Airspeed(m/s),Roll(deg),Pitch(deg),Yaw(deg),Latitude,Longitude,Satellites,BatVoltage(V),BatCurrent(A),BatPower(W),BatLevel(%),BatTemp(C),FCVoltage(V),FCCurrent(A),FCPower(W),FCTemp(C),FCTank(%),FCPressure(bar),DCBusVoltage(V),DCBusCurrent(A),DCBusPower(W),MotorPower(W),RSSI(dBm)\n";
+    const csv = XLSX.utils.sheet_to_csv(XLSX.utils.json_to_sheet(frames.map(toExportRow)));
 
-    frames.forEach((f) => {
-      csv += `${new Date(f.timestamp).toLocaleTimeString()},${f.timestamp},${f.flight.altitude.toFixed(2)},${f.flight.speed.toFixed(2)},${f.flight.roll.toFixed(1)},${f.flight.pitch.toFixed(1)},${f.flight.yaw.toFixed(1)},${f.gps.latitude.toFixed(6)},${f.gps.longitude.toFixed(6)},${f.gps.satellites},${f.battery.voltage.toFixed(2)},${f.battery.current.toFixed(2)},${(f.batteryPower ?? f.battery.voltage * f.battery.current).toFixed(1)},${f.battery.percentage.toFixed(1)},${f.battery.temperature.toFixed(1)},${f.fuelCell.voltage.toFixed(2)},${f.fuelCell.current.toFixed(2)},${(f.fcPower ?? f.fuelCell.voltage * f.fuelCell.current).toFixed(1)},${f.fuelCell.temperature.toFixed(1)},${f.fuelCell.tankPercentage.toFixed(1)},${f.fuelCell.pressure.toFixed(1)},${f.dcBus.voltage.toFixed(2)},${f.dcBus.current.toFixed(2)},${(f.dcBusPower ?? f.dcBus.voltage * f.dcBus.current).toFixed(1)},${(f.motor?.power ?? 0).toFixed(1)},${f.signal.rssi}\n`;
-    });
-
-    const encodedUri = encodeURI("data:text/csv;charset=utf-8," + csv);
+    const encodedUri = "data:text/csv;charset=utf-8," + encodeURIComponent("\uFEFF" + csv);
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
     link.setAttribute("download", filename);
@@ -175,86 +205,26 @@ export default function Telemetry() {
 
   // Export ALL received telemetry from history
   const handleExportAllExcel = () => {
-    const len = history.altitude.length;
-    const frames: Telemetry[] = [];
-    for (let i = 0; i < len; i++) {
-      frames.push({
-        timestamp: missionStartTime + (history.altitude[i]?.time ?? 0) * 1000,
-        flight: {
-          altitude: history.altitude[i]?.value ?? 0,
-          speed: history.speed[i]?.value ?? 0,
-          roll: current.flight.roll,
-          pitch: current.flight.pitch,
-          yaw: current.flight.yaw,
-        },
-        gps: current.gps,
-        battery: {
-          voltage: history.batteryVoltage[i]?.value ?? 0,
-          current: history.batteryCurrent[i]?.value ?? 0,
-          percentage: current.battery.percentage,
-          temperature: current.battery.temperature,
-        },
-        batteryPower: history.batteryPower[i]?.value ?? 0,
-        fuelCell: {
-          voltage: history.fuelCellVoltage[i]?.value ?? 0,
-          current: history.fuelCellCurrent[i]?.value ?? 0,
-          temperature: current.fuelCell.temperature,
-          tankPercentage: current.fuelCell.tankPercentage,
-          pressure: current.fuelCell.pressure,
-        },
-        fcPower: history.fuelCellPower[i]?.value ?? 0,
-        dcBus: {
-          voltage: history.dcBusVoltage[i]?.value ?? 0,
-          current: history.dcBusCurrent[i]?.value ?? 0,
-        },
-        dcBusPower: history.dcBusPower[i]?.value ?? 0,
-        signal: { rssi: history.rssi[i]?.value ?? 0 },
-        motor: { power: history.motorPower[i]?.value ?? 0 },
-      });
-    }
-    exportSnapshotsToExcel(frames.length > 0 ? frames : [current], `AeroTwin_All_Telemetry_${Date.now()}.xlsx`);
+    exportSnapshotsToExcel(recentFrames.length > 0 ? recentFrames : [current], `AeroTwin_All_Telemetry_${Date.now()}.xlsx`);
   };
 
   const handleExportAllCSV = () => {
-    const len = history.altitude.length;
-    const frames: Telemetry[] = [];
-    for (let i = 0; i < len; i++) {
-      frames.push({
-        timestamp: missionStartTime + (history.altitude[i]?.time ?? 0) * 1000,
-        flight: {
-          altitude: history.altitude[i]?.value ?? 0,
-          speed: history.speed[i]?.value ?? 0,
-          roll: current.flight.roll,
-          pitch: current.flight.pitch,
-          yaw: current.flight.yaw,
-        },
-        gps: current.gps,
-        battery: {
-          voltage: history.batteryVoltage[i]?.value ?? 0,
-          current: history.batteryCurrent[i]?.value ?? 0,
-          percentage: current.battery.percentage,
-          temperature: current.battery.temperature,
-        },
-        batteryPower: history.batteryPower[i]?.value ?? 0,
-        fuelCell: {
-          voltage: history.fuelCellVoltage[i]?.value ?? 0,
-          current: history.fuelCellCurrent[i]?.value ?? 0,
-          temperature: current.fuelCell.temperature,
-          tankPercentage: current.fuelCell.tankPercentage,
-          pressure: current.fuelCell.pressure,
-        },
-        fcPower: history.fuelCellPower[i]?.value ?? 0,
-        dcBus: {
-          voltage: history.dcBusVoltage[i]?.value ?? 0,
-          current: history.dcBusCurrent[i]?.value ?? 0,
-        },
-        dcBusPower: history.dcBusPower[i]?.value ?? 0,
-        signal: { rssi: history.rssi[i]?.value ?? 0 },
-        motor: { power: history.motorPower[i]?.value ?? 0 },
-      });
-    }
-    exportSnapshotsToCSV(frames.length > 0 ? frames : [current], `AeroTwin_All_Telemetry_${Date.now()}.csv`);
+    exportSnapshotsToCSV(recentFrames.length > 0 ? recentFrames : [current], `AeroTwin_All_Telemetry_${Date.now()}.csv`);
   };
+
+  // Download the PDF analysis report
+  const downloadReport = (frames: Telemetry[], fullFrames: boolean, session?: RecordingSession) => {
+    if (frames.length === 0) {
+      setDownloadMsg("No telemetry received yet, so there is nothing to report.");
+      return;
+    }
+    const filename = `AeroTwin_Telemetry_Report_${Date.now()}.pdf`;
+    downloadTelemetryReport(frames, fullFrames, filename, session);
+    setDownloadMsg(`Downloaded PDF report: ${filename}`);
+  };
+
+  const session: RecordingSession | undefined =
+    recordStart !== null && recordEnd !== null ? { start: recordStart, end: recordEnd } : undefined;
 
   const isTabVisible = (tab: CategoryTab) => activeTab === "ALL" || activeTab === tab;
 
@@ -313,48 +283,36 @@ export default function Telemetry() {
           <button className={styles.btn} onClick={handleExportAllCSV} title="Export All Telemetry as CSV">
             <Download size={13} /> CSV
           </button>
+          <button className={styles.btn} onClick={() => downloadReport(recentFrames, false)} title="Download PDF analysis report of recent telemetry">
+            <FileText size={13} /> PDF REPORT
+          </button>
         </div>
 
-        {/* Right: Timed Telemetry Frame Recorder */}
+        {/* Right: Start / Stop Recorder with live duration */}
         <div className={styles.recorderControls}>
           <div className={styles.toolbarTitle}>
-            <Timer size={16} color="var(--accent-amber)" /> RECORDER FRAME:
+            <Timer size={16} color="var(--accent-amber)" /> RECORDER:
           </div>
 
-          {!isRecording ? (
-            <>
-              <span style={{ font: "var(--type-caption)", color: "var(--text-instrument)" }}>DURATION (s):</span>
-              <input
-                type="number"
-                min={5}
-                max={600}
-                className={styles.input}
-                value={recordSeconds}
-                onChange={(e) => setRecordSeconds(Math.max(5, parseInt(e.target.value) || 10))}
-              />
-              <button className={`${styles.btn} ${styles.btnRecord}`} onClick={startRecording} title="Start Timed Recording">
-                <Circle size={10} fill="currentColor" /> START RECORDING ({recordSeconds}s)
-              </button>
-            </>
-          ) : (
-            <>
-              <span style={{ font: "var(--type-caption)", fontWeight: 600, color: "var(--status-critical)", display: "flex", alignItems: "center", gap: 6 }}>
-                <Circle size={10} fill="currentColor" style={{ animation: "pulse 1s ease-in-out infinite" }} /> RECORDING LIVE... ({secondsLeft}s left)
-              </span>
-              <button className={`${styles.btn} ${styles.btnRecordActive}`} onClick={stopRecording} title="Stop Recording">
-                <Square size={10} fill="currentColor" /> STOP RECORDING
-              </button>
-            </>
-          )}
+          <button className={`${styles.btn} ${styles.btnRecord}`} onClick={startRecording} disabled={isRecording} style={{ opacity: isRecording ? 0.4 : 1 }} title="Start Recording">
+            <Circle size={10} fill="currentColor" /> START
+          </button>
+          <button className={`${styles.btn} ${isRecording ? styles.btnRecordActive : ""}`} onClick={stopRecording} disabled={!isRecording} style={{ opacity: isRecording ? 1 : 0.4 }} title="Stop Recording">
+            <Square size={10} fill="currentColor" /> STOP
+          </button>
 
-          {recordingFinished && recordedFrames.length > 0 && !isRecording && (
+          <span style={{ font: "var(--type-caption)", fontWeight: 600, color: isRecording ? "var(--status-critical)" : "var(--text-instrument)" }}>
+            DURATION: <span style={{ fontFamily: "var(--font-mono)" }}>{formatDuration(durationMs)}</span>
+          </span>
+
+          {session && recordedFrames.length > 0 && (
             <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
               <span style={{ font: "var(--type-caption)", color: "var(--status-nominal)" }}>
                 CAPTURED {recordedFrames.length} FRAMES:
               </span>
               <button
                 className={styles.btn}
-                onClick={() => exportSnapshotsToExcel(recordedFrames, `Recorded_Telemetry_${recordedFrames.length}frames_${Date.now()}.xlsx`)}
+                onClick={() => exportSnapshotsToExcel(recordedFrames, `Recorded_Telemetry_${recordedFrames.length}frames_${Date.now()}.xlsx`, session)}
                 title="Download Recorded Frames as Excel"
               >
                 <FileSpreadsheet size={13} /> RECORDED EXCEL
@@ -365,6 +323,13 @@ export default function Telemetry() {
                 title="Download Recorded Frames as CSV"
               >
                 <Download size={13} /> RECORDED CSV
+              </button>
+              <button
+                className={styles.btn}
+                onClick={() => downloadReport(recordedFrames, true, session)}
+                title="Download PDF analysis report of the recording"
+              >
+                <FileText size={13} /> RECORDED PDF REPORT
               </button>
               <button
                 className={styles.btn}
@@ -381,6 +346,53 @@ export default function Telemetry() {
 
       {/* ── Multi-metric Cards Grid ──────────────────────────── */}
       <div className={styles.grid}>
+
+        {/* Hydrogen supply */}
+        {isTabVisible("FUEL_CELL") && (
+          <InstrumentCard label="HYDROGEN SUPPLY" live={connected ? "live" : "lost"}>
+            <div className={styles.cardBody}>
+              <div style={valueList}>
+                <ValueRow label="TANK PRESSURE" value={fmt(current.system?.pressureBar, 1)} unit="bar" />
+                <ValueRow label="H2 REMAINING" value={fmt(current.fuelCell.tankPercentage, 1)} unit="%" />
+                <ValueRow label="H2 MASS" value={fmt(current.system?.h2Grams, 1)} unit="g" />
+                <ValueRow label="H2 TIME LEFT" value={fmtHours(current.fuelCell.H2remainingTime)} />
+              </div>
+            </div>
+          </InstrumentCard>
+        )}
+
+        {/* Throttle & battery */}
+        {isTabVisible("BATTERY") && (
+          <InstrumentCard label="THROTTLE & BATTERY" live={connected ? "live" : "lost"}>
+            <div className={styles.cardBody}>
+              <div style={valueList}>
+                <ValueRow label="REAR THROTTLE" value={fmt(current.system?.throttlePercent, 0)} unit="%" />
+                <ValueRow label="BATTERY REMAINING" value={fmt(current.battery.percentage, 1)} unit="%" />
+                <ValueRow label="BATTERY TIME LEFT" value={fmtHours(current.battery.batteryRemainingTime)} />
+              </div>
+            </div>
+          </InstrumentCard>
+        )}
+
+        {/* Fuel cell system status: one small card per value */}
+        {isTabVisible("FUEL_CELL") && (
+          <div style={{ gridColumn: "1 / -1", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 12 }}>
+            {[
+              { label: "SOLENOID VALVE", value: fmtOnOff(current.system?.solenoidOpen) },
+              { label: "FC FAN", value: fmtOnOff(current.system?.fcFanOn) },
+              { label: "EXPECTED POWER", value: fmt(current.system?.expectedPower, 1), unit: "W" },
+              { label: "ACTUAL POWER", value: fmt(current.system?.actualPower, 1), unit: "W" },
+              { label: "TEMPERATURE", value: fmt(current.system?.temperature, 1), unit: "°C" },
+            ].map(({ label, value, unit }) => (
+              <InstrumentCard key={label} label={label} live={connected ? "live" : "lost"}>
+                <div>
+                  <span className={styles.statValue}>{value}</span>
+                  {unit && <span className={styles.statUnit}>{unit}</span>}
+                </div>
+              </InstrumentCard>
+            ))}
+          </div>
+        )}
 
         {/* GPS Fix & Satellites */}
         {isTabVisible("GPS") && (
@@ -676,3 +688,4 @@ export default function Telemetry() {
     </div>
   );
 }
+

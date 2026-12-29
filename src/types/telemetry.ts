@@ -12,9 +12,9 @@ export interface FlightData {
 export interface BatteryData {
   voltage: number;         // V
   current: number;         // A
-  percentage: number;      // 0–100
+  batteryPercent: number;      // 0–100
   temperature: number;     // °C
-  timeRemaining?: number;  // hours remaining (from ESP32 estimation; undefined = unknown)
+  batteryRemainingTime?: number;  // hours remaining (from ESP32 estimation; undefined = unknown)
 }
 
 
@@ -25,7 +25,7 @@ export interface FuelCellData {
   temperature: number;     // °C
   tankPercentage: number;  // 0–100 % (H2 fuel level)
   pressure: number;        // bar
-  h2TimeRemaining?: number; // hours remaining (from ESP32 estimation; undefined = unknown)
+  H2remainingTime?: number; // hours remaining (from ESP32 estimation; undefined = unknown)
 }
 
 
@@ -60,6 +60,19 @@ export interface SignalData {
 export type ComponentFaultStatus = "normal" | "warning" | "fault" | "disconnected" | "nodata";
 
 
+/** System values from the 102-byte ESP32 packet. */
+export interface SystemData {
+  h2Grams: number;          // g of H2 remaining
+  pressureBar: number;     // bar
+  throttlePercent: number;  // rear throttle, 0–100
+  solenoidOpen: boolean;
+  fcFanOn: boolean;
+  expectedPower: number;    // W
+  actualPower: number;      // W
+  temperature: number;    // °C
+}
+
+
 /** One complete telemetry snapshot matching received ESP32 packet. */
 export interface Telemetry {
   timestamp: number;  // epoch ms
@@ -71,6 +84,8 @@ export interface Telemetry {
   dcBus: DcBusData;
   signal: SignalData;
   motor: MotorData;
+  /** Undefined until the board sends the 102-byte packet */
+  system?: SystemData;
 
   /* ── Extended fields from ESP32 binary protocol ────────── */
   /** Fuel cell power output (Watts), from binary packet bytes 0-1 */

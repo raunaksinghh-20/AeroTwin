@@ -61,6 +61,9 @@ interface TelemetryStore {
   /** Rolling time-series windows for charts. */
   history: TelemetryHistory;
 
+  /** Rolling window of complete snapshots, used by the exports. */
+  frames: Telemetry[];
+
   /** UDP connection status. */
   connectionStatus: ConnectionStatus;
 
@@ -98,6 +101,7 @@ function pushPoint(
 export const useTelemetryStore = create<TelemetryStore>((set) => ({
   current: DEFAULT_TELEMETRY,
   history: emptyHistory(),
+  frames: [],
   connectionStatus: "disconnected",
   missionStartTime: Date.now(),
   alerts: [],
@@ -116,6 +120,7 @@ export const useTelemetryStore = create<TelemetryStore>((set) => ({
       return {
         current: t,
         alerts: newAlerts,
+        frames: [...state.frames, t].slice(-MAX_HISTORY),
         history: {
           altitude:        pushPoint(state.history.altitude,        elapsed, t.flight.altitude),
           speed:           pushPoint(state.history.speed,           elapsed, t.flight.speed),
@@ -141,5 +146,5 @@ export const useTelemetryStore = create<TelemetryStore>((set) => ({
     })),
 
   resetMission: () =>
-    set({ missionStartTime: Date.now(), history: emptyHistory() }),
+    set({ missionStartTime: Date.now(), history: emptyHistory(), frames: [] }),
 }));

@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useTelemetryStore } from "../store/telemetryStore";
 import { useSettingsStore } from "../store/settingsStore";
 import { updateBackendUdpPort } from "../lib/tauriCommands";
-import type { Telemetry } from "../types/telemetry";
+import type { SystemData, Telemetry } from "../types/telemetry";
 
 
 /* ── Shape of the JSON emitted by Rust after binary parse ── */
@@ -25,13 +25,14 @@ interface EspStructTelemetry {
   fcPower: number;
   dcBusPower: number;
   /** Estimated battery hours remaining, 0 = not yet available from ESP32 */
-  timeRemaining: number;
+  batteryRemainingTime: number;
   /** Estimated H2 fuel hours remaining, 0 = not yet available from ESP32 */
-  h2TimeRemaining: number;
+  H2remainingTime: number;
   /** Attitude in degrees */
   roll: number;
   pitch: number;
   yaw: number;
+  system: SystemData | null;
 }
 
 
@@ -61,16 +62,16 @@ function mapEspToTelemetry(esp: EspStructTelemetry): Telemetry {
       current:       esp.batteryCurrent,
       percentage:    batPct,
       temperature:   25,
-      timeRemaining: esp.timeRemaining > 0 ? esp.timeRemaining : undefined,
+      batteryRemainingTime: esp.batteryRemainingTime > 0 ? esp.batteryRemainingTime : undefined,
     },
 
     fuelCell: {
       voltage:         esp.fcVoltage,
       current:         esp.fcCurrent,
-      temperature:     35,
+      temperature:     esp.system?.temperature ?? 35,
       tankPercentage:  h2Pct,
-      pressure:        1.5,
-      h2TimeRemaining: esp.h2TimeRemaining > 0 ? esp.h2TimeRemaining : undefined,
+      pressure:        esp.system?.pressureBar ?? 1.5,
+      H2remainingTime: esp.H2remainingTime > 0 ? esp.H2remainingTime : undefined,
     },
 
     dcBus: {
@@ -81,6 +82,8 @@ function mapEspToTelemetry(esp: EspStructTelemetry): Telemetry {
     motor: {
       power: esp.motorPower > 0 ? esp.motorPower : (esp.dcBusPower > 0 ? esp.dcBusPower : (esp.batteryPower + esp.fcPower)),
     },
+
+    system: esp.system ?? undefined,
 
     /* ── Extended fields from binary protocol ────────────── */
     fcPower:              esp.fcPower,
